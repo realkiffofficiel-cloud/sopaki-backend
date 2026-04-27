@@ -1,29 +1,17 @@
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
-const fs = require('fs');
-const path = require('path');
+const { Pool } = require('pg');
+
+// === CONNEXION POSTGRESQL ===
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
+});
 
 // === CONSTANTES MÉTIER ===
-const ECHELONS_PAR_CATEGORIE = 6;
-const INSCRIPTIONS_PAR_ECHELON = 3;
-
 const RISTOURNES = {
-  A: {
-    1: 0,
-    2: 0,
-    3: 0,
-    4: 23500,
-    5: 47000,
-    6: 94000,
-  },
-  B: {
-    7: 150000,
-    8: 250000,
-    9: 400000,
-    10: 650000,
-    11: 1000000,
-    12: 1500000,
-  }
+  A: { 1: 0, 2: 0, 3: 0, 4: 23500, 5: 47000, 6: 94000 },
+  B: { 7: 150000, 8: 250000, 9: 400000, 10: 650000, 11: 1000000, 12: 1500000 }
 };
 
 const PACK_EAU = {
@@ -49,9 +37,7 @@ const PACK_EAU = {
   }
 };
 
-// === PERSISTANCE FICHIER ===
-const DB_PATH = path.join(__dirname, '../data/db.json');
-
+// === BASE EN MÉMOIRE (synchronisée avec PostgreSQL) ===
 const db = {
   users: [],
   membres: [],
@@ -60,82 +46,80 @@ const db = {
   notifications: [],
 };
 
-function saveDb() {
+// === PERSISTANCE POSTGRESQL ===
+async function saveDb() {
+  const client = await pool.connect();
   try {
-    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Erreur sauvegarde DB:', err);
-  }
-}
-
-function loadDb() {
-  try {
-    if (fs.existsSync(DB_PATH)) {
-      const data = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-      db.users = data.users || [];
-      db.membres = data.membres || [];
-      db.commandes = data.commandes || [];
-      db.transactions = data.transactions || [];
-      db.notifications = data.notifications || [];
-      console.log(`📂 Base de données chargée (${db.users.length} utilisateurs)`);
+    await client.query('BEGIN');
+    for (const key of ['users', 'membres', 'commandes', 'transactions', 'notifications']) {
+      await client.query(
+        `INSERT INTO sopaki_store (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = $2`,
+        [key, JSON.stringify(db[key])]
+      );
     }
+    await client.query('COMMIT');
   } catch (err) {
-    console.error('Erreur chargement DB:', err);
+    await client.query('ROLLBACK');
+    console.error('Erreur sauvegarde DB:', err.message);
+  } finally {
+    client.release();
   }
 }
 
-// Charger les données existantes
-loadDb();
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sopaki_store (
+      key VARCHAR(50) PRIMARY KEY,
+      value JSONB NOT NULL DEFAULT '[]'
+    )
+  `);
 
-// Créer l'admin par défaut s'il n'existe pas
-if (!db.users.find(u => u.email === 'admin@sopaki.cm')) {
-  const adminHash = bcrypt.hashSync('admin123', 10);
-  db.users.push({
-    id: 'admin-001',
-    nom: 'KITIO',
-    prenom: 'Christian',
-    email: 'admin@sopaki.cm',
-    telephone: '+237600000000',
-    passwordHash: adminHash,
-    referralCode: 'SOPAKI-ADMIN',
-    parainId: null,
-    role: 'admin',
-    createdAt: new Date().toISOString()
-  });
-  db.membres.push({
-    userId: 'admin-001',
-    categorie: 'B',
-    echelon: 12,
-    filleuls: [],
-    totalRistournes: 0,
-    statut: 'actif'
-  });
-  saveDb();
+  for (const key of ['users', 'membres', 'commandes', 'transactions', 'notifications']) {
+    await pool.query(
+      `INSERT INTO sopaki_store (key, value) VALUES ($1, '[]') ON CONFLICT (key) DO NOTHING`,
+      [key]
+    );
+  }
+
+  const result = await pool.query('SELECT key, value FROM sopaki_store');
+  for (const row of result.rows) {
+    if (db[row.key] !== undefined) db[row.key] = row.value;
+  }
+
+  console.log(`📂 Base de données chargée (${db.users.length} utilisateurs)`);
+
+  if (!db.users.find(u => u.email === 'admin@sopaki.cm')) {
+    const adminHash = bcrypt.hashSync('admin123', 10);
+    db.users.push({
+      id: 'admin-001',
+      nom: 'KITIO',
+      prenom: 'Christian',
+      email: 'admin@sopaki.cm',
+      telephone: '+237600000000',
+      passwordHash: adminHash,
+      referralCode: 'SOPAKI-ADMIN',
+      parainId: null,
+      role: 'admin',
+      createdAt: new Date().toISOString()
+    });
+    db.membres.push({
+      userId: 'admin-001',
+      categorie: 'B',
+      echelon: 12,
+      filleuls: [],
+      totalRistournes: 0,
+      cotisation: 0,
+      statut: 'actif'
+    });
+    await saveDb();
+    console.log('👤 Compte admin créé : admin@sopaki.cm / admin123');
+  }
 }
 
 // ===========================
 // LOGIQUE PARRAINAGE / ÉCHELON
 // ===========================
-
-function filleulsRequis(echelon) {
-  return Math.pow(3, echelon);
-}
-
-function compterFilleulsActifs(userId, profondeur = 1, visited = new Set()) {
-  if (profondeur === 0 || visited.has(userId)) return 0;
-  visited.add(userId);
-
-  const membre = db.membres.find(m => m.userId === userId);
-  if (!membre) return 0;
-
-  let count = 0;
-  for (const filleulId of membre.filleuls) {
-    count += 1;
-    count += compterFilleulsActifs(filleulId, profondeur - 1, visited);
-  }
-  return count;
-}
 
 function filleulsParNiveau(userId) {
   const niveaux = {};
@@ -159,9 +143,7 @@ function mettreAJourEchelon(userId) {
   let nouvelEchelon = membre.echelon;
 
   if (membre.categorie === 'A') {
-    const filleulsDirects = (niveaux[1] || 0);
-
-    if (filleulsDirects >= 3 && membre.echelon < 2) nouvelEchelon = 1;
+    if ((niveaux[1] || 0) >= 3 && membre.echelon < 2) nouvelEchelon = 1;
     if ((niveaux[1] || 0) >= 3 && (niveaux[2] || 0) >= 9 && membre.echelon < 3) nouvelEchelon = 2;
     if ((niveaux[1] || 0) >= 3 && (niveaux[2] || 0) >= 9 && (niveaux[3] || 0) >= 27 && membre.echelon < 4) nouvelEchelon = 3;
     if ((niveaux[3] || 0) >= 27 && (niveaux[4] || 0) >= 81 && membre.echelon < 5) nouvelEchelon = 4;
@@ -176,26 +158,20 @@ function mettreAJourEchelon(userId) {
       return;
     }
   } else if (membre.categorie === 'B') {
-    const niveauxRelB = {
-      1: (niveaux[1] || 0),
-      2: (niveaux[2] || 0),
-      3: (niveaux[3] || 0),
-    };
-    if (niveauxRelB[1] >= 3 && membre.echelon === 7) nouvelEchelon = 8;
-    if (niveauxRelB[1] >= 3 && niveauxRelB[2] >= 9 && membre.echelon === 8) nouvelEchelon = 9;
-    if (niveauxRelB[2] >= 9 && niveauxRelB[3] >= 27 && membre.echelon === 9) nouvelEchelon = 10;
-    if (niveauxRelB[3] >= 27 && membre.echelon === 10) nouvelEchelon = 11;
+    const n = { 1: niveaux[1] || 0, 2: niveaux[2] || 0, 3: niveaux[3] || 0 };
+    if (n[1] >= 3 && membre.echelon === 7) nouvelEchelon = 8;
+    if (n[1] >= 3 && n[2] >= 9 && membre.echelon === 8) nouvelEchelon = 9;
+    if (n[2] >= 9 && n[3] >= 27 && membre.echelon === 9) nouvelEchelon = 10;
+    if (n[3] >= 27 && membre.echelon === 10) nouvelEchelon = 11;
     if (membre.echelon === 11) nouvelEchelon = 12;
   }
 
   if (nouvelEchelon !== membre.echelon) {
     membre.echelon = nouvelEchelon;
     const ristourne = RISTOURNES[membre.categorie]?.[nouvelEchelon] || 0;
-    if (ristourne > 0) {
-      crediterRistourne(userId, ristourne);
-    }
+    if (ristourne > 0) crediterRistourne(userId, ristourne);
     ajouterNotification(userId,
-      `🚀 Vous êtes passé à l'Échelon ${nouvelEchelon} (Catégorie ${membre.categorie}) ! ${ristourne > 0 ? `Ristourne: ${ristourne.toLocaleString()} FCFA` : ''}`
+      `🚀 Échelon ${nouvelEchelon} (Catégorie ${membre.categorie}) atteint !${ristourne > 0 ? ` Ristourne : ${ristourne.toLocaleString()} FCFA` : ''}`
     );
   }
 }
@@ -209,7 +185,7 @@ function crediterRistourne(userId, montant) {
     userId,
     type: 'ristourne',
     montant,
-    description: `Ristourne Échelon ${membre.echelon} - Catégorie ${membre.categorie}`,
+    description: `Gain parrainage — +${montant.toLocaleString()} FCFA`,
     createdAt: new Date().toISOString()
   });
 }
@@ -248,7 +224,7 @@ function enregistrerMembre(userId, referralCode) {
 
       if (nbFilleuls >= 3) {
         crediterRistourne(parrain.id, 1300);
-        ajouterNotification(parrain.id, `🎉 Filleul #${nbFilleuls} parrainé ! +1 300 FCFA de gain ajoutés.`);
+        ajouterNotification(parrain.id, `🎉 Filleul #${nbFilleuls} parrainé ! +1 300 FCFA ajoutés.`);
       } else {
         ajouterNotification(parrain.id, `👥 Nouveau filleul inscrit ! (${nbFilleuls}/3 avant vos premiers gains)`);
       }
@@ -313,7 +289,7 @@ function creerCommande(userId, packId, adresseLivraison) {
         description: `Cotisation sauvegardée - Pack Gold`,
         createdAt: new Date().toISOString()
       });
-      ajouterNotification(userId, `💰 1 000 FCFA sauvegardés en cotisation grâce à votre Pack Gold ! Total : ${membre.cotisation.toLocaleString()} FCFA`);
+      ajouterNotification(userId, `💰 1 000 FCFA sauvegardés en cotisation ! Total : ${membre.cotisation.toLocaleString()} FCFA`);
     }
   }
 
@@ -324,6 +300,7 @@ function creerCommande(userId, packId, adresseLivraison) {
 module.exports = {
   db,
   saveDb,
+  initDb,
   PACK_EAU,
   RISTOURNES,
   enregistrerMembre,
