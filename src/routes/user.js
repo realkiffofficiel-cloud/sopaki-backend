@@ -22,6 +22,7 @@ router.get('/profil', authMiddleware, (req, res) => {
       categorie: membre.categorie,
       echelon: membre.echelon,
       totalRistournes: membre.totalRistournes,
+      cotisation: membre.cotisation || 0,
       statut: membre.statut,
       nbFilleulsDirects: membre.filleuls.length
     }
@@ -56,6 +57,7 @@ router.get('/echelons', authMiddleware, (req, res) => {
     categorieActuelle: membre.categorie,
     echelonActuel: membre.echelon,
     totalRistournes: membre.totalRistournes,
+    cotisation: membre.cotisation || 0,
     niveaux,
     progression
   });

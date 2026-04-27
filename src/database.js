@@ -27,23 +27,25 @@ const RISTOURNES = {
 };
 
 const PACK_EAU = {
-  BOUTEILLES: {
-    id: 'pack_bouteilles',
-    nom: 'Pack 6 Bouteilles d\'eau',
-    prix: 2500,
-    quantite: 6,
-    unite: 'bouteilles',
-    image: '/images/pack_bouteilles.jpg',
-    description: 'Eau minérale fraîche en bouteilles de 1,5L. Idéale pour la maison et le bureau.'
-  },
-  SACHETS: {
-    id: 'pack_sachets',
-    nom: 'Pack 50 Sachets d\'eau',
-    prix: 2500,
+  NORMAL: {
+    id: 'pack_normal',
+    nom: 'Pack Normal',
+    prix: 1000,
     quantite: 50,
     unite: 'sachets',
     image: '/images/pack_sachets.jpg',
-    description: 'Sachets d\'eau purifiée SOPAKI. Pratiques pour la route et les événements.'
+    description: '50 sachets d\'eau purifiée SOPAKI.',
+    cotisation: 0
+  },
+  GOLD: {
+    id: 'pack_gold',
+    nom: 'Pack Gold',
+    prix: 2500,
+    quantite: 50,
+    unite: 'sachets',
+    image: '/images/pack_gold.jpg',
+    description: '50 sachets d\'eau purifiée SOPAKI + 1 000 FCFA sauvegardés en cotisation à chaque achat.',
+    cotisation: 1000
   }
 };
 
@@ -231,6 +233,7 @@ function enregistrerMembre(userId, referralCode) {
     echelon: 0,
     filleuls: [],
     totalRistournes: 0,
+    cotisation: 0,
     statut: 'actif'
   });
 
@@ -241,7 +244,15 @@ function enregistrerMembre(userId, referralCode) {
     const membreParrain = db.membres.find(m => m.userId === parrain.id);
     if (membreParrain) {
       membreParrain.filleuls.push(userId);
-      ajouterNotification(parrain.id, `👥 Nouveau filleul inscrit sous votre parrainage !`);
+      const nbFilleuls = membreParrain.filleuls.length;
+
+      if (nbFilleuls >= 3) {
+        crediterRistourne(parrain.id, 1300);
+        ajouterNotification(parrain.id, `🎉 Filleul #${nbFilleuls} parrainé ! +1 300 FCFA de gain ajoutés.`);
+      } else {
+        ajouterNotification(parrain.id, `👥 Nouveau filleul inscrit ! (${nbFilleuls}/3 avant vos premiers gains)`);
+      }
+
       mettreAJourEchelon(parrain.id);
       remonterEchelons(parrain.id);
     }
@@ -289,6 +300,22 @@ function creerCommande(userId, packId, adresseLivraison) {
     description: `Achat - ${pack.nom}`,
     createdAt: new Date().toISOString()
   });
+
+  if (pack.cotisation > 0) {
+    const membre = db.membres.find(m => m.userId === userId);
+    if (membre) {
+      membre.cotisation = (membre.cotisation || 0) + pack.cotisation;
+      db.transactions.push({
+        id: uuidv4(),
+        userId,
+        type: 'cotisation',
+        montant: pack.cotisation,
+        description: `Cotisation sauvegardée - Pack Gold`,
+        createdAt: new Date().toISOString()
+      });
+      ajouterNotification(userId, `💰 1 000 FCFA sauvegardés en cotisation grâce à votre Pack Gold ! Total : ${membre.cotisation.toLocaleString()} FCFA`);
+    }
+  }
 
   saveDb();
   return commande;
